@@ -12,10 +12,25 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock_for(path: str) -> threading.Lock:
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(path)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[path] = lock
+        return lock
 
 SEND_STATES = frozenset(
     {"accepted", "in_flight", "sent", "delivered", "wake", "unknown"}
@@ -26,9 +41,9 @@ class Journal:
     def __init__(self, state_dir: str) -> None:
         self.dir = Path(state_dir)
         self.path = self.dir / "journal.json"
+        self.lock_path = self.dir / "journal.lock"
         self._ensure_dir()
-        self.data = self._load()
-        self._recover_in_flight()
+        self.data: dict[str, Any] = {"sends": {}, "incoming": {}}
 
     def _ensure_dir(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -43,7 +58,8 @@ class Journal:
         data.setdefault("incoming", {})
         return data
 
-    def _recover_in_flight(self) -> None:
+    def recover_stale(self) -> None:
+        """Caller must hold the exclusive lock. Stale in-flight sends become unknown."""
         changed = False
         for rec in self.data["sends"].values():
             if rec.get("state") in {"accepted", "in_flight"}:
@@ -51,6 +67,25 @@ class Journal:
                 changed = True
         if changed:
             self.save()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        # flock is per-process on Linux, so a thread lock covers two adapter
+        # instances in one process. flock covers separate processes.
+        thread_lock = _thread_lock_for(str(self.lock_path.resolve()))
+        thread_lock.acquire()
+        try:
+            fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self.data = self._load()
+                self.recover_stale()
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+        finally:
+            thread_lock.release()
 
     def save(self) -> None:
         tmp = self.path.with_suffix(".tmp")

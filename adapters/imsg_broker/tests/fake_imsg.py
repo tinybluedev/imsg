@@ -58,35 +58,77 @@ def main() -> int:
         return 2
     cmd = args[0]
     if cmd == "send":
-        if len(args) < 3:
+        if len(args) < 2:
+            sys.stderr.write("usage: imsg send <uri> <text>\n")
+            return 2
+        if os.environ.get("FAKE_IMSG_HOLD_SEND") == "1":
+            (root / "hold.pid").write_text(str(os.getpid()), encoding="utf-8")
+            while True:
+                time.sleep(1)
+        if "--stdin" in args:
+            text = sys.stdin.read()
+            if text.endswith("\n"):
+                text = text[:-1]
+        elif len(args) >= 3:
+            text_parts = [part for part in args[2:] if not part.startswith("--")]
+            text = " ".join(text_parts)
+        else:
             sys.stderr.write("usage: imsg send <uri> <text>\n")
             return 2
         guid = str(uuid.uuid4())
         append_jsonl(
             root / "sends.jsonl",
-            {"guid": guid, "handle": args[1], "text": args[2] if len(args) == 3 else " ".join(args[2:])},
+            {"guid": guid, "handle": args[1], "text": text},
         )
         sys.stdout.write(f"sent guid={guid} group_id=fake-group\n")
         return 0
     if cmd == "listen":
+        json_events = "--json-events" in args
         events = load_jsonl(root / "listen.jsonl")
         for ev in events:
             kind = ev.get("kind")
             if kind == "msg":
-                sys.stdout.write(
-                    "[msg] {sender} ({guid}, verified=True, attachments=0): {text}\n".format(
-                        sender=ev["sender"],
-                        guid=ev["guid"],
-                        text=ev["text"],
+                if json_events:
+                    sys.stdout.write(
+                        json.dumps(
+                            {
+                                "type": "msg",
+                                "sender": ev["sender"],
+                                "guid": ev["guid"],
+                                "verified": True,
+                                "attachments": 0,
+                                "text": ev["text"],
+                            }
+                        )
+                        + "\n"
                     )
-                )
+                else:
+                    sys.stdout.write(
+                        "[msg] {sender} ({guid}, verified=True, attachments=0): {text}\n".format(
+                            sender=ev["sender"],
+                            guid=ev["guid"],
+                            text=ev["text"],
+                        )
+                    )
             elif kind == "delivered":
-                sys.stdout.write(
-                    '[delivered] uuid=Some("{guid}") from=Some("{sender}")\n'.format(
-                        guid=ev["guid"],
-                        sender=ev.get("sender", "mailto:peer@example.com"),
+                if json_events:
+                    sys.stdout.write(
+                        json.dumps(
+                            {
+                                "type": "delivered",
+                                "guid": ev["guid"],
+                                "sender": ev.get("sender", "mailto:peer@example.com"),
+                            }
+                        )
+                        + "\n"
                     )
-                )
+                else:
+                    sys.stdout.write(
+                        '[delivered] uuid=Some("{guid}") from=Some("{sender}")\n'.format(
+                            guid=ev["guid"],
+                            sender=ev.get("sender", "mailto:peer@example.com"),
+                        )
+                    )
         (root / "listen.jsonl").write_text("", encoding="utf-8")
         return 0
     sys.stderr.write("unknown command\n")

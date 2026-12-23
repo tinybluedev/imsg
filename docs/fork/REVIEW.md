@@ -102,12 +102,13 @@ Environment variables that hold or point at secrets:
 Leak paths:
 
 - Process environment is visible to the same user via `/proc`.
-- `imsg send` takes message text as argv (`src/bin/imsg.rs` 3270–3355). There
-  is no stdin or file path for text.
+- `imsg send` still takes message text as argv by default (`src/bin/imsg.rs`
+  3313–3404). Opt-in `--stdin` reads the text from standard input instead.
 - `imsg twofa <code>` puts the 2FA code on argv (3180–3182).
 - `--baa-token` puts the bearer token on argv (3161–3162, 3212–3213).
-- `imsg listen` prints sender handles and message text (2696–2703) and the
-  local handle (2815).
+- `imsg listen` still prints sender handles and message text by default
+  (2725–2740). Opt-in `--json-events` writes one escaped JSON object per
+  event.
 - `imsg doctor` prints DSID (762), default handle (862), and saved BAA command
   or URL (876–879).
 - `main` always calls `LocalStore::open` (3151), which reads or creates store
@@ -148,10 +149,12 @@ No telemetry, analytics, or crash-reporting host was found in source or docs.
 
 ### High
 
-1. **Message text is a CLI argument.** `src/bin/imsg.rs` 3270–3355. Local
-   process lists can see outbound text. The adapter cannot avoid this without
-   changing upstream CLI.
-2. **Listen prints handles and message text.** `src/bin/imsg.rs` 2696–2703.
+1. **Message text is a CLI argument by default.** `src/bin/imsg.rs` 3313–3404.
+   Local process lists can see outbound text unless the caller passes
+   `--stdin`. The adapter uses `--stdin`.
+2. **Listen prints handles and message text by default.** `src/bin/imsg.rs`
+   2725–2740. `--json-events` is opt-in and keeps each event on one escaped
+   line. Default human output is unchanged.
 3. **2FA codes are CLI arguments.** `src/bin/imsg.rs` 3180–3182.
 4. **BAA bearer tokens can be CLI arguments.** `src/bin/imsg.rs` 3161–3162 and
    3212–3213.
@@ -222,8 +225,13 @@ Successful offline counts:
 | Suite | Passed | Failed | Ignored |
 | --- | ---: | ---: | ---: |
 | lib unittests | 186 | 0 | 0 |
-| `src/bin/imsg.rs` unittests | 3 | 0 | 0 |
+| `src/bin/imsg.rs` unittests | 4 | 0 | 0 |
 | `tests/cleanroom_integration.rs` | 4 | 0 | 0 |
 | `examples/send_message.rs` | 0 | 0 | 0 |
 | doctests | 0 | 0 | 0 |
-| **Total** | **193** | **0** | **0** |
+| **Total** | **194** | **0** | **0** |
+
+The extra CLI unit test checks that `--json-events` escapes newlines in
+message text. Default listen output is unchanged. This follow-up re-ran the
+same offline commands after the additive `--stdin` and `--json-events`
+flags.

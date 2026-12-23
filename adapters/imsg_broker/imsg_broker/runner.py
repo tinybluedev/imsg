@@ -24,6 +24,7 @@ def run_imsg(
     args: Sequence[str],
     timeout_secs: float,
     env: Mapping[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     child_env = os.environ.copy()
     if env:
@@ -36,6 +37,7 @@ def run_imsg(
             text=True,
             timeout=timeout_secs,
             env=child_env,
+            input=stdin_text,
         )
     except subprocess.TimeoutExpired as exc:
         raise ChildTimeout("imsg child timed out") from exc

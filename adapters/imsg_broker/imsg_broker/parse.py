@@ -8,20 +8,14 @@
 # in all copies or substantial portions of the Work. See LICENSE and NOTICE
 # in this repository and in this folder.
 
-"""Parse imsg CLI stdout. Parsed handles and text stay in memory only."""
+"""Parse imsg CLI stdout. Only escaped JSON event records are trusted."""
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
-MSG_RE = re.compile(
-    r"^\[msg\] (?P<sender>.+?) \((?P<guid>[^,]+), verified=(?P<verified>[^,]+), "
-    r"attachments=(?P<attachments>\d+)\): (?P<text>.*)$"
-)
-DELIVERED_RE = re.compile(
-    r"^\[delivered\] uuid=(?:Some\(\"(?P<guid1>[^\"]+)\"\)|(?P<guid2>\S+))"
-)
 SENT_RE = re.compile(r"^sent guid=(?P<guid>\S+)")
 WAKE_RE = re.compile(r"\[\[imsg-event:(?P<event_id>[A-Za-z0-9._:-]+)\]\]")
 
@@ -47,24 +41,30 @@ def parse_sent_guid(stdout: str) -> str | None:
 
 
 def parse_listen(stdout: str) -> tuple[list[IncomingMessage], list[DeliveryReceipt]]:
+    """Parse one JSON object per line. Human-readable lines are ignored."""
     messages: list[IncomingMessage] = []
     receipts: list[DeliveryReceipt] = []
     for raw in stdout.splitlines():
         line = raw.strip()
-        msg = MSG_RE.match(line)
-        if msg:
-            messages.append(
-                IncomingMessage(
-                    sender=msg.group("sender"),
-                    guid=msg.group("guid"),
-                    text=msg.group("text"),
-                )
-            )
+        if not line.startswith("{"):
             continue
-        delivered = DELIVERED_RE.match(line)
-        if delivered:
-            guid = delivered.group("guid1") or delivered.group("guid2")
-            if guid:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        kind = obj.get("type")
+        if kind == "msg":
+            sender = obj.get("sender")
+            guid = obj.get("guid")
+            text = obj.get("text")
+            if isinstance(sender, str) and isinstance(guid, str) and isinstance(text, str):
+                messages.append(IncomingMessage(sender=sender, guid=guid, text=text))
+            continue
+        if kind == "delivered":
+            guid = obj.get("guid")
+            if isinstance(guid, str) and guid:
                 receipts.append(DeliveryReceipt(guid=guid))
     return messages, receipts
 

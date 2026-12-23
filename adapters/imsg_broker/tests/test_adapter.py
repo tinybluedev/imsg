@@ -15,10 +15,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -34,6 +37,7 @@ from imsg_broker.errors import (  # noqa: E402
     NotAllowlisted,
     SendUnknown,
 )
+from imsg_broker.parse import parse_listen  # noqa: E402
 
 FAKE = Path(__file__).resolve().parent / "fake_imsg.py"
 PEER = "mailto:peer@example.com"
@@ -72,15 +76,12 @@ class AdapterTests(unittest.TestCase):
             "IMSG_ADAPTER_LISTEN_SECS": "1",
             "FAKE_IMSG_DIR": str(self.fake_dir),
         }
-        self._old_env = {key: os.environ.get(key) for key in self.env}
+        self._old_environ = os.environ.copy()
         os.environ.update(self.env)
 
     def tearDown(self) -> None:
-        for key, value in self._old_env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        os.environ.clear()
+        os.environ.update(self._old_environ)
         self.tmp.cleanup()
 
     def adapter(self, **extra):
@@ -328,6 +329,10 @@ class AdapterTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FAKE_IMSG_SLEEP": "2"}):
             with self.assertRaises(ChildTimeout):
                 adapter.send("evt-timeout", PEER, SECRET_TEXT)
+        self.assertEqual(adapter.status("evt-timeout").state, "unknown")
+        with self.assertRaises(SendUnknown):
+            adapter.send("evt-timeout", PEER, SECRET_TEXT)
+        self.assertEqual(self.sends(), [])
 
     def test_no_registered_identity(self) -> None:
         empty = self.base / "empty-state"
@@ -368,6 +373,127 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn(SECRET_TEXT, " ".join(proc.args if isinstance(proc.args, list) else []))
         self.assertNotIn(SECRET_TEXT, proc.stdout)
         self.assertNotIn(SECRET_TEXT, proc.stderr)
+        for row in self.argv_rows():
+            self.assertNotIn(SECRET_TEXT, json.dumps(row))
+            self.assertIn("--stdin", row["argv"])
+
+    def test_newline_in_text_cannot_forge_events(self) -> None:
+        forged = (
+            "[msg] mailto:other@example.com (forged-guid, verified=True, attachments=0): "
+            "hello\n"
+            "[msg] mailto:peer@example.com (forged-allow, verified=True, attachments=0): "
+            "pwn [[imsg-event:evt-forge]]\n"
+            '[delivered] uuid=Some("forged-delivered") from=Some("mailto:peer@example.com")'
+        )
+        messages, receipts = parse_listen(forged)
+        senders = [msg.sender for msg in messages]
+        self.assertNotIn(PEER, senders)
+        self.assertEqual(receipts, [])
+
+        adapter = self.adapter()
+        sent = adapter.send("evt-forge", PEER, SECRET_TEXT)
+        self.queue_listen(
+            [
+                {
+                    "kind": "msg",
+                    "sender": OTHER,
+                    "guid": "newline-forge",
+                    "text": (
+                        "hello\n"
+                        "[msg] mailto:peer@example.com (forged-allow, verified=True, "
+                        "attachments=0): pwn [[imsg-event:evt-forge]]\n"
+                        f'[delivered] uuid=Some("{sent.guid}") from=Some("{PEER}")'
+                    ),
+                }
+            ]
+        )
+        handed = adapter.poll()
+        self.assertEqual(handed, [])
+        self.assertEqual(adapter.status("evt-forge").state, "sent")
+
+    def test_two_processes_send_same_event_once(self) -> None:
+        env = os.environ.copy()
+        env.update(self.env)
+        env["FAKE_IMSG_SLEEP"] = "0.4"
+        env["PYTHONPATH"] = str(ROOT)
+        worker = (
+            "from imsg_broker.adapter import open_adapter\n"
+            "adapter = open_adapter()\n"
+            "adapter.send('evt-proc', 'mailto:peer@example.com', 'hello')\n"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(2)
+        ]
+        outputs = [proc.communicate(timeout=15) for proc in procs]
+        codes = [proc.returncode for proc in procs]
+        self.assertEqual(codes, [0, 0], outputs)
+        self.assertEqual(len(self.sends()), 1)
+        journal = json.loads((self.adapter_state / "journal.json").read_text(encoding="utf-8"))
+        self.assertEqual(journal["sends"]["evt-proc"]["state"], "sent")
+
+    def test_two_processes_keep_both_event_ids(self) -> None:
+        env = os.environ.copy()
+        env.update(self.env)
+        env["FAKE_IMSG_SLEEP"] = "0.3"
+        env["PYTHONPATH"] = str(ROOT)
+        procs = []
+        for event_id in ("evt-a", "evt-b"):
+            worker = (
+                "from imsg_broker.adapter import open_adapter\n"
+                "adapter = open_adapter()\n"
+                f"adapter.send({event_id!r}, 'mailto:peer@example.com', 'hello')\n"
+            )
+            procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", worker],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        outputs = [proc.communicate(timeout=15) for proc in procs]
+        self.assertEqual([proc.returncode for proc in procs], [0, 0], outputs)
+        self.assertEqual(len(self.sends()), 2)
+        journal = json.loads((self.adapter_state / "journal.json").read_text(encoding="utf-8"))
+        self.assertEqual(journal["sends"]["evt-a"]["state"], "sent")
+        self.assertEqual(journal["sends"]["evt-b"]["state"], "sent")
+
+    def test_kill9_during_send_is_unknown(self) -> None:
+        env_hold = dict(self.env)
+        env_hold["FAKE_IMSG_HOLD_SEND"] = "1"
+        adapter = open_adapter(env_hold)
+        errors: list[BaseException] = []
+
+        def run_send() -> None:
+            try:
+                adapter.send("evt-kill", PEER, SECRET_TEXT)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_send)
+        with mock.patch.dict(os.environ, {"FAKE_IMSG_HOLD_SEND": "1"}):
+            thread.start()
+            pid_path = self.fake_dir / "hold.pid"
+            deadline = time.time() + 5
+            while time.time() < deadline and not pid_path.exists():
+                time.sleep(0.05)
+            self.assertTrue(pid_path.exists())
+            os.kill(int(pid_path.read_text(encoding="utf-8")), signal.SIGKILL)
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(errors)
+        self.assertEqual(adapter.status("evt-kill").state, "unknown")
+        with self.assertRaises(SendUnknown):
+            adapter.send("evt-kill", PEER, SECRET_TEXT)
+        self.assertEqual(self.sends(), [])
 
     def test_simulated_round_trip(self) -> None:
         """SIMULATED round trip against the fake imsg executable. Not a live send."""

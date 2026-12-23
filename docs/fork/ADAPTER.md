@@ -1,8 +1,9 @@
 # Optional imsg transport adapter
 
 This adapter is a Python 3.11 standard-library package in
-`adapters/imsg_broker/`. It is off by default. Upstream Rust sources are
-unchanged.
+`adapters/imsg_broker/`. It is off by default. The fork CLI gained two
+opt-in flags: `imsg send --stdin` and `imsg listen --json-events`. Default
+CLI output and argv send behavior are unchanged.
 
 License: MITNC-1.0. The copyright notice, permission notice, and Section 2
 (NO CLAUDE EXCLUSION) from `LICENSE` apply to this file and to the adapter
@@ -50,17 +51,24 @@ metrics = adapter.metrics()
 `send(event_id, handle, text)`:
 
 - Rejects handles that are not on the allowlist.
-- Records `accepted`, then `in_flight`, then `sent` after `imsg send` prints
+- Takes an exclusive journal lock, reloads `journal.json`, then records
+  `accepted`, then `in_flight`, then `sent` after `imsg send` prints
   `sent guid=...`.
-- A repeated `event_id` never sends twice, including after restart.
-- If a crash leaves `accepted` or `in_flight`, restart marks the event
-  `unknown` and a later send with that id raises `SendUnknown`. The adapter
-  does not resend automatically.
+- Passes message text to `imsg send --stdin`, so the text is not on the
+  child argv.
+- A repeated `event_id` never sends twice, including after restart and
+  across adapter instances or processes that share the state directory.
+- If a timeout, failed child, or crash leaves `accepted` or `in_flight`,
+  the event becomes `unknown` at once and stays `unknown`. A later send
+  with that id raises `SendUnknown`. The adapter does not resend
+  automatically.
 
-`poll()` runs `imsg listen` with a timeout and returns each new allowlisted
-incoming message once. Non-allowlisted incoming messages are dropped. The
-journal stores the incoming id and a drop marker only. Handle and content are
-not written.
+`poll()` runs `imsg listen --json-events` with a timeout and returns each
+new allowlisted incoming message once. Non-allowlisted incoming messages
+are dropped. The journal stores the incoming id and a drop marker only.
+Handle and content are not written. Human-readable listen lines are
+ignored. Message text cannot forge a second event because JSON escapes
+newlines.
 
 `status(event_id)` returns one of `accepted`, `sent`, `delivered`, `wake`, or
 `unknown`. Delivery receipts move `sent` to `delivered`. Delivery is not a
@@ -86,12 +94,17 @@ Logs, metrics, errors, and the journal do not store message text, handles, or
 chat history. Incoming event objects returned to the broker still hold text
 and sender in memory so the broker can act on them.
 
-## Finding: imsg send text is argv-only
+## Finding: `--retry-5032` can resubmit to devices that already accepted
 
-`imsg send` accepts message text only as command-line arguments
-(`src/bin/imsg.rs` 3270–3355). There is no stdin or file option. The adapter
-CLI keeps text off its own argv by reading stdin, then has to pass that text
-to `imsg send` as argv. Local process listings can still see it.
+`src/messages.rs` `send_with_5032_retry` (2230–2264) sends once, polls, and
+if any `SendConfirm` has `status = 5032`, it re-queries devices and calls
+`send_message_to_devices` again for every refreshed target, using the same
+message id. Docs say `5032` is a per-device status
+(`docs/09-imessage-wire-and-features.md` 130 and 205–208). A mixed result
+(`s=0` on one device and `s=5032` on another) therefore resubmits to devices
+that already accepted. The code does not show recipient-side GUID
+deduplication. Adding `--retry-5032` could cause a second delivery, so the
+adapter does not pass that flag.
 
 ## Tests
 
@@ -100,19 +113,27 @@ cd adapters/imsg_broker
 python3.11 -m unittest discover -s tests -v
 ```
 
-Last run: **19 passed, 0 failed, 0 ignored**. Tests use
+Last run, network off: **23 passed, 0 failed, 0 ignored**. Tests use
 `tests/fake_imsg.py`. One test is labeled **SIMULATED** and is not a live
-iMessage round trip.
+iMessage round trip. Coverage added in this follow-up:
+
+- Newline text cannot forge `[msg]`, `[delivered]`, or wake records.
+- Two real processes sharing one state directory send one event id once and
+  keep both records when the ids differ.
+- A child timeout marks the event `unknown` immediately and a later send
+  raises `SendUnknown`.
+- `kill -9` of the fake executable during send marks the event `unknown`.
+- Send text is passed on stdin, not fake argv.
 
 ## What is not proven
 
 - No live Apple account, registration, attestation, or Apple server contact.
 - No real `imsg send` or `imsg listen` against Apple.
 - Delivery and wake behavior are proven only against the fake executable.
-- The adapter does not hide `imsg send` argv from the local process list.
-- `imsg listen` still prints handles and text to the child stdout; the adapter
-  parses that stream and does not write those values to its journal or logs.
-- Crash recovery is tested with injected hooks, not a real `kill -9` during a
-  live send.
+- Default `imsg send` still accepts text as argv. The adapter uses `--stdin`.
+- Default `imsg listen` still prints handles and text. The adapter uses
+  `--json-events` and does not write those values to its journal or logs.
 - Allowlist matching is exact after mailto/tel normalization. It is not a
   contacts or group policy engine.
+- `--retry-5032` is omitted because the current retry path can resubmit to
+  devices that already accepted.

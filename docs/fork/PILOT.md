@@ -95,7 +95,11 @@ On the signer device: the Secure Enclave key stays there. The helper binary
 and, for HTTP mode, a bearer token would live on that device.
 
 Adapter journal, if the adapter is later enabled: event ids and states only,
-under `IMSG_ADAPTER_STATE_DIR`, file mode `0600`.
+under `IMSG_ADAPTER_STATE_DIR`, file mode `0600`. A `journal.lock` file
+serializes adapter instances and processes that share that directory.
+The adapter would call `imsg send --stdin` and `imsg listen --json-events`.
+It would not pass `--retry-5032`, because that retry can resubmit to devices
+that already accepted.
 
 ## Approvals a live pilot would need
 
@@ -119,3 +123,6 @@ approval for all of the following:
 8. Approve renewal about every 90 days, including another hardware BAA step.
 9. Keep the adapter off until those approvals exist. This repository change
    does not enable it.
+10. If a later live send uses `--retry-5032`, approve that retry only after
+    confirming recipient devices drop a repeated message GUID. Current code
+    can resubmit to devices that already returned `s=0`.

@@ -15,12 +15,13 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Callable, Mapping
 
 from .config import AdapterConfig, load_config, normalize_handle
 from .errors import (
     AdapterDisabled,
     ChildFailed,
+    ChildTimeout,
     NoRegisteredIdentity,
     NotAllowlisted,
     SendUnknown,
@@ -130,51 +131,63 @@ class Adapter:
             env["IMSG_STATE_DIR"] = self.config.imsg_state_dir
         return env
 
+    def _mark_unknown(self, event_id: str) -> None:
+        self.journal.put_send(event_id, "unknown")
+        self.metrics_state.sends_unknown += 1
+
     def send(self, event_id: str, handle: str, text: str) -> SendResult:
         if not event_id or not event_id.strip():
             raise ChildFailed("missing event id")
         event_id = event_id.strip()
-        existing = self.journal.get_send(event_id)
-        if existing:
-            self.metrics_state.duplicates += 1
-            state = existing["state"]
-            if state == "unknown":
-                self.metrics_state.sends_unknown += 1
-                raise SendUnknown("send outcome unknown")
-            return SendResult(event_id=event_id, state=state, guid=existing.get("guid"))
+        with self.journal.exclusive():
+            existing = self.journal.get_send(event_id)
+            if existing:
+                self.metrics_state.duplicates += 1
+                state = existing["state"]
+                if state in {"unknown", "accepted", "in_flight"}:
+                    if state != "unknown":
+                        self._mark_unknown(event_id)
+                    else:
+                        self.metrics_state.sends_unknown += 1
+                    raise SendUnknown("send outcome unknown")
+                return SendResult(
+                    event_id=event_id, state=state, guid=existing.get("guid")
+                )
 
-        if not self.config.allows(handle):
-            raise NotAllowlisted("handle is not allowlisted")
+            if not self.config.allows(handle):
+                raise NotAllowlisted("handle is not allowlisted")
 
-        self.journal.put_send(event_id, "accepted")
-        self.metrics_state.sends_accepted += 1
-        log.info("send accepted event_id=%s", event_id)
-        self.journal.put_send(event_id, "in_flight")
-        if self.crash_hook:
-            self.crash_hook("after_in_flight")
+            self.journal.put_send(event_id, "accepted")
+            self.metrics_state.sends_accepted += 1
+            log.info("send accepted event_id=%s", event_id)
+            self.journal.put_send(event_id, "in_flight")
+            if self.crash_hook:
+                self.crash_hook("after_in_flight")
 
-        # imsg send accepts message text only as argv. There is no stdin or file path.
-        proc = run_imsg(
-            self.config.imsg_bin,
-            ["send", normalize_handle(handle), text],
-            self.config.timeout_secs,
-            env=self._child_env(),
-        )
-        if self.crash_hook:
-            self.crash_hook("after_send")
-        if proc.returncode != 0:
-            self.journal.put_send(event_id, "unknown")
-            self.metrics_state.sends_unknown += 1
-            raise ChildFailed("imsg send failed")
-        guid = parse_sent_guid(proc.stdout)
-        if not guid:
-            self.journal.put_send(event_id, "unknown")
-            self.metrics_state.sends_unknown += 1
-            raise ChildFailed("imsg send failed")
-        self.journal.put_send(event_id, "sent", guid=guid)
-        self.metrics_state.sends_sent += 1
-        log.info("send sent event_id=%s", event_id)
-        return SendResult(event_id=event_id, state="sent", guid=guid)
+            try:
+                proc = run_imsg(
+                    self.config.imsg_bin,
+                    ["send", normalize_handle(handle), "--stdin"],
+                    self.config.timeout_secs,
+                    env=self._child_env(),
+                    stdin_text=text,
+                )
+            except (ChildTimeout, ChildFailed):
+                self._mark_unknown(event_id)
+                raise
+            if self.crash_hook:
+                self.crash_hook("after_send")
+            if proc.returncode != 0:
+                self._mark_unknown(event_id)
+                raise ChildFailed("imsg send failed")
+            guid = parse_sent_guid(proc.stdout)
+            if not guid:
+                self._mark_unknown(event_id)
+                raise ChildFailed("imsg send failed")
+            self.journal.put_send(event_id, "sent", guid=guid)
+            self.metrics_state.sends_sent += 1
+            log.info("send sent event_id=%s", event_id)
+            return SendResult(event_id=event_id, state="sent", guid=guid)
 
     def poll(self) -> list[IncomingEvent]:
         proc = run_imsg(
@@ -185,6 +198,7 @@ class Adapter:
                 "1",
                 "--duration",
                 str(self.config.listen_secs),
+                "--json-events",
             ],
             self.config.timeout_secs,
             env=self._child_env(),
@@ -194,63 +208,65 @@ class Adapter:
         messages, receipts = parse_listen(proc.stdout)
         handed: list[IncomingEvent] = []
 
-        for receipt in receipts:
-            event_id = self.journal.find_send_by_guid(receipt.guid)
-            if not event_id:
-                continue
-            rec = self.journal.get_send(event_id)
-            if rec and rec["state"] in {"sent", "delivered"}:
-                if rec["state"] != "delivered":
-                    self.journal.put_send(event_id, "delivered", guid=receipt.guid)
-                    self.metrics_state.deliveries += 1
-                    log.info("delivery event_id=%s", event_id)
+        with self.journal.exclusive():
+            for receipt in receipts:
+                event_id = self.journal.find_send_by_guid(receipt.guid)
+                if not event_id:
+                    continue
+                rec = self.journal.get_send(event_id)
+                if rec and rec["state"] in {"sent", "delivered"}:
+                    if rec["state"] != "delivered":
+                        self.journal.put_send(event_id, "delivered", guid=receipt.guid)
+                        self.metrics_state.deliveries += 1
+                        log.info("delivery event_id=%s", event_id)
 
-        for msg in messages:
-            if self.journal.incoming_seen(msg.guid):
-                self.metrics_state.duplicates += 1
-                continue
-            if not self.config.allows(msg.sender):
-                self.journal.mark_incoming(msg.guid, "dropped")
-                self.metrics_state.incoming_dropped += 1
-                log.info("incoming dropped")
-                continue
-            wake_for = wake_event_id(msg.text)
-            if wake_for and self.journal.get_send(wake_for):
-                rec = self.journal.get_send(wake_for)
-                guid = rec.get("guid") if rec else None
-                self.journal.put_send(wake_for, "wake", guid=guid)
-                self.metrics_state.wakes += 1
-                self.journal.mark_incoming(msg.guid, "wake")
+            for msg in messages:
+                if self.journal.incoming_seen(msg.guid):
+                    self.metrics_state.duplicates += 1
+                    continue
+                if not self.config.allows(msg.sender):
+                    self.journal.mark_incoming(msg.guid, "dropped")
+                    self.metrics_state.incoming_dropped += 1
+                    log.info("incoming dropped")
+                    continue
+                wake_for = wake_event_id(msg.text)
+                if wake_for and self.journal.get_send(wake_for):
+                    rec = self.journal.get_send(wake_for)
+                    guid = rec.get("guid") if rec else None
+                    self.journal.put_send(wake_for, "wake", guid=guid)
+                    self.metrics_state.wakes += 1
+                    self.journal.mark_incoming(msg.guid, "wake")
+                    self.metrics_state.incoming_handed += 1
+                    log.info("wake receipt event_id=%s", wake_for)
+                    handed.append(
+                        IncomingEvent(
+                            incoming_id=msg.guid,
+                            kind="wake",
+                            text=msg.text,
+                            sender=msg.sender,
+                            wake_for=wake_for,
+                        )
+                    )
+                    continue
+                self.journal.mark_incoming(msg.guid, "message")
                 self.metrics_state.incoming_handed += 1
-                log.info("wake receipt event_id=%s", wake_for)
+                log.info("incoming handed incoming_id=%s", msg.guid)
                 handed.append(
                     IncomingEvent(
                         incoming_id=msg.guid,
-                        kind="wake",
+                        kind="message",
                         text=msg.text,
                         sender=msg.sender,
-                        wake_for=wake_for,
                     )
                 )
-                continue
-            self.journal.mark_incoming(msg.guid, "message")
-            self.metrics_state.incoming_handed += 1
-            log.info("incoming handed incoming_id=%s", msg.guid)
-            handed.append(
-                IncomingEvent(
-                    incoming_id=msg.guid,
-                    kind="message",
-                    text=msg.text,
-                    sender=msg.sender,
-                )
-            )
         return handed
 
     def status(self, event_id: str) -> SendResult:
-        rec = self.journal.get_send(event_id)
-        if not rec:
-            raise ChildFailed("unknown event id")
-        return SendResult(event_id=event_id, state=rec["state"], guid=rec.get("guid"))
+        with self.journal.exclusive():
+            rec = self.journal.get_send(event_id)
+            if not rec:
+                raise ChildFailed("unknown event id")
+            return SendResult(event_id=event_id, state=rec["state"], guid=rec.get("guid"))
 
     def metrics(self) -> dict[str, int]:
         return self.metrics_state.snapshot()

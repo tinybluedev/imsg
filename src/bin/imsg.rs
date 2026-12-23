@@ -1978,6 +1978,7 @@ struct SendOptions {
     url_preview: Option<String>,
     url_title: Option<String>,
     retry_5032: bool,
+    stdin: bool,
     bold: bool,
     italic: bool,
     underline: bool,
@@ -2684,6 +2685,43 @@ fn cmd_courier_typing(dir: &Path, uri: &str, is_typing: bool) -> Result<()> {
     Ok(())
 }
 
+fn received_event_json(ev: &ReceivedEvent) -> Option<serde_json::Value> {
+    match ev {
+        ReceivedEvent::Message {
+            msg,
+            sender,
+            verified,
+            ..
+        } => Some(json!({
+            "type": "msg",
+            "sender": sender,
+            "guid": msg.id,
+            "verified": verified,
+            "attachments": msg.attachments.len(),
+            "text": msg.text,
+        })),
+        ReceivedEvent::Delivered { uuid, sender, .. } => Some(json!({
+            "type": "delivered",
+            "guid": uuid,
+            "sender": sender,
+        })),
+        ReceivedEvent::SendConfirm { uuid, status } => Some(json!({
+            "type": "confirm",
+            "guid": uuid,
+            "status": status,
+        })),
+        _ => None,
+    }
+}
+
+fn print_received_event_json(ev: &ReceivedEvent) {
+    use std::io::Write as _;
+    if let Some(value) = received_event_json(ev) {
+        println!("{value}");
+        let _ = std::io::stdout().flush();
+    }
+}
+
 fn print_received_event(ev: &ReceivedEvent) {
     use std::io::Write as _;
     match ev {
@@ -2764,6 +2802,7 @@ struct ListenOptions {
     baa_token: Option<String>,
     baa_cmd: Option<String>,
     download_attachments_dir: Option<PathBuf>,
+    json_events: bool,
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -2877,7 +2916,11 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                     if store.apply_event(ev) {
                         mutated = true;
                     }
-                    print_received_event(ev);
+                    if opts.json_events {
+                        print_received_event_json(ev);
+                    } else {
+                        print_received_event(ev);
+                    }
                     if let ReceivedEvent::RegistrationRefreshRequired { .. } = ev {
                         need_renew = true;
                     }
@@ -3102,7 +3145,7 @@ fn print_help(dir: &Path) {
     eprintln!();
     eprintln!("Messaging & APNs courier:");
     eprintln!("  query  <handle>                    Resolve peer IDS devices and capabilities");
-    eprintln!("  send   <h1[,h2]> [opts] <text>     Send iMessage (--reply-to GUID --subject S --effect E --text-effect E --bold --italic --url-preview URL --group-id ID --retry-5032 --wait N)");
+    eprintln!("  send   <h1[,h2]> [opts] <text>     Send iMessage (--reply-to GUID --subject S --effect E --text-effect E --bold --italic --url-preview URL --group-id ID --retry-5032 --wait N --stdin)");
     eprintln!("  send-file <h1[,h2]> <path> [--caption TEXT] [--group-id ID] [--verify-download] [--wait N]");
     eprintln!("                                     Upload attachment via MMCS (c=150) and send over PQ3");
     eprintln!("  group-rename <h1,h2> [--group-id ID] [--wait N] <name>");
@@ -3118,7 +3161,7 @@ fn print_help(dir: &Path) {
     eprintln!("  edit   <handle> <guid> <text>      Edit a previously sent message");
     eprintln!("  unsend <handle> <guid>             Retract (unsend) a previously sent message");
     eprintln!("  typing <handle> [on|off]           Send typing indicator");
-    eprintln!("  listen [--interval N] [--duration N] [--auto-renew --baa-cmd CMD] [--download-attachments DIR]");
+    eprintln!("  listen [--interval N] [--duration N] [--auto-renew --baa-cmd CMD] [--download-attachments DIR] [--json-events]");
     eprintln!("                                     Run APNs courier daemon and update LocalStore");
     eprintln!();
     eprintln!("Local store & iCloud:");
@@ -3340,19 +3383,24 @@ fn main() {
                             opts.retry_5032 = true;
                             i += 1;
                         }
+                        "--stdin" => {
+                            opts.stdin = true;
+                            i += 1;
+                        }
                         other => {
                             text_parts.push(other);
                             i += 1;
                         }
                     }
                 }
-                if text_parts.is_empty() && opts.url_preview.is_none() {
-                    Err(IMessageError::Protocol(
-                        "usage: imsg send <uri[,uri2]> [opts] <text>".into(),
-                    ))
-                } else {
-                    cmd_courier_send_rich(&dir, &recipients, &text_parts.join(" "), &opts)
-                        .map(|_| 0)
+                match resolve_send_text(opts.stdin, &text_parts) {
+                    Ok(text) if text.is_empty() && opts.url_preview.is_none() => {
+                        Err(IMessageError::Protocol(
+                            "usage: imsg send <uri[,uri2]> [opts] <text>".into(),
+                        ))
+                    }
+                    Ok(text) => cmd_courier_send_rich(&dir, &recipients, &text, &opts).map(|_| 0),
+                    Err(e) => Err(e),
                 }
             }
             None => Err(IMessageError::Protocol(
@@ -3556,6 +3604,7 @@ fn main() {
                     .or(cfg.baa_cmd),
                 download_attachments_dir: flag_value(&args, "--download-attachments")
                     .map(PathBuf::from),
+                json_events: args.iter().any(|a| a == "--json-events"),
             };
             cmd_listen(&dir, &opts).map(|_| 0)
         }
@@ -3578,6 +3627,34 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+fn resolve_send_text(stdin: bool, text_parts: &[&str]) -> Result<String> {
+    if stdin {
+        if !text_parts.is_empty() {
+            return Err(IMessageError::Protocol(
+                "imsg send --stdin cannot also take text arguments".into(),
+            ));
+        }
+        read_stdin_text()
+    } else {
+        Ok(text_parts.join(" "))
+    }
+}
+
+fn read_stdin_text() -> Result<String> {
+    use std::io::Read as _;
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(IMessageError::Io)?;
+    if buf.ends_with('\n') {
+        buf.pop();
+        if buf.ends_with('\r') {
+            buf.pop();
+        }
+    }
+    Ok(buf)
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
@@ -3650,5 +3727,26 @@ mod tests {
             linked_uris: vec![],
         };
         assert!(find_self_target(&[target_other, target_self], &own_token).is_some());
+    }
+
+    #[test]
+    fn json_event_escapes_newlines_in_message_text() {
+        let msg = imsg::messages::IMMessage::new_text(
+            "hello\n[msg] mailto:peer@example.com (forged, verified=True, attachments=0): pwn",
+            vec!["mailto:other@example.com".into()],
+            "mailto:other@example.com".into(),
+        );
+        let ev = ReceivedEvent::Message {
+            msg,
+            sender: "mailto:other@example.com".into(),
+            verified: Some(true),
+            wants_delivered: false,
+        };
+        let value = received_event_json(&ev).expect("json event");
+        let line = value.to_string();
+        assert!(!line.contains('\n'));
+        assert_eq!(value["type"], "msg");
+        assert_eq!(value["sender"], "mailto:other@example.com");
+        assert!(value["text"].as_str().unwrap().contains('\n'));
     }
 }
